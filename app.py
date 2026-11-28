@@ -1,18 +1,21 @@
 import ctypes
 import json
+import multiprocessing
 import sys
 import threading
-import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
+import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
 from engine import CaptionEngine, LiveSession, microphone_blocks, microphones, sample_blocks
 
-if sys.platform == "darwin":
-    from overlay_macos import SubtitleOverlay
-else:
+if sys.platform != "darwin":
     from overlay import SubtitleOverlay
 
 
@@ -181,8 +184,12 @@ class CaptionApp:
                 self.overlay.hide()
             return
         if self.overlay is None:
-            self.overlay = SubtitleOverlay(self.root, self.zh_font, self.en_font, self.change_overlay_lock,
-                                           self.hide_overlay, self.restore_controls)
+            if sys.platform == "darwin":
+                from overlay_macos import SubtitleOverlay as NativeOverlay
+            else:
+                NativeOverlay = SubtitleOverlay
+            self.overlay = NativeOverlay(self.root, self.zh_font, self.en_font, self.change_overlay_lock,
+                                         self.hide_overlay, self.restore_controls)
             self.apply_overlay_lock()
         chinese = self.chinese.cget("text")
         english = self.english.cget("text") if self.records or self.session else ""
@@ -356,6 +363,8 @@ def self_test(report):
     entries = []
     errors = []
     try:
+        if sys.platform == "darwin":
+            from overlay_macos import SubtitleOverlay as _MacOverlay
         engine = CaptionEngine(BASE / "models")
         source = lambda stop, ready: sample_blocks(BASE / "演示音频.wav", stop, ready, False)
         LiveSession(engine, source, lambda *event: events.put(event)).start()

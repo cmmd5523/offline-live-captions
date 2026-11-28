@@ -42,32 +42,41 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: -r requirements.txt
           python -m pip check
-          python -c 'import _tkinter; print(_tkinter.TK_VERSION)'
+          python -c 'import _tkinter, engine, overlay_macos; print("Tk", _tkinter.TK_VERSION)'
           python scripts/fetch_models.py
       - name: Build native app
         run: python -m PyInstaller --noconfirm OfflineLiveCaptions-macOS.spec
       - name: Verify architecture, signing, and offline captions
+        timeout-minutes: 3
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
           HF_HUB_OFFLINE: '1'
         run: |
           app='dist/OfflineLiveCaptions.app'
           binary="$app/Contents/MacOS/OfflineLiveCaptions"
+          echo "Verifying $EXPECTED_ARCH executable"
           test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
-          codesign --verify --deep --strict "$app"
-          "$binary" --self-test "$RUNNER_TEMP/captions.json"
-          cat "$RUNNER_TEMP/captions.json"
-          python - "$RUNNER_TEMP/captions.json" <<'PY'
+          codesign --verify --deep --strict --verbose=1 "$app"
+          echo 'Running bundled offline inference'
+          python - "$binary" "$RUNNER_TEMP/captions.json" <<'PY'
           import json
+          import subprocess
           import sys
           from pathlib import Path
-          result = json.loads(Path(sys.argv[1]).read_text())
+          binary, output = sys.argv[1:]
+          completed = subprocess.run([str(Path(binary).resolve()), '--self-test', output], timeout=90)
+          report = Path(output)
+          if report.exists():
+              print(report.read_text())
+          completed.check_returncode()
+          result = json.loads(report.read_text())
           assert len(result['captions']) == 3 and not result['errors']
           assert 'Hong Kong' in result['captions'][0][1]
           assert 'ROCm' in result['captions'][1][1]
           assert '推理性能' in result['captions'][2][2]
           PY
       - name: Exercise desktop overlay if the runner has a desktop session
+        timeout-minutes: 2
         env:
           HF_HUB_OFFLINE: '1'
         run: |
