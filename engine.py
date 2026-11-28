@@ -148,7 +148,7 @@ class CaptionEngine:
         result = subprocess.run(
             [str(self.native_whisper), "-m", str(self.native_model), "-f", "-", "-l", "en",
              "-ng", "-t", "4", "-ac", "400", "-nt", "-np", "-nf", "-bo", "1", "-bs", "1",
-             "--prompt", HOTWORDS],
+             "-otxt", "-of", "-", "--prompt", HOTWORDS],
             input=buffer.getvalue(), capture_output=True, timeout=25,
         )
         if result.returncode:
