@@ -1,0 +1,93 @@
+name: Build macOS desktop captions
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - '**.spec'
+      - 'requirements.txt'
+      - '开始使用-macOS.txt'
+      - '演示音频.wav'
+      - '.github/workflows/build-macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: macOS ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            name: AppleSilicon
+          - runner: macos-15-intel
+            arch: x86_64
+            name: Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch == 'x86_64' && 'x64' || 'arm64' }}
+      - name: Install dependencies and download pinned models
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.txt
+          python -m pip check
+          python -c 'import _tkinter; print(_tkinter.TK_VERSION)'
+          python scripts/fetch_models.py
+      - name: Build native app
+        run: python -m PyInstaller --noconfirm OfflineLiveCaptions-macOS.spec
+      - name: Verify architecture, signing, and offline captions
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          HF_HUB_OFFLINE: '1'
+        run: |
+          app='dist/OfflineLiveCaptions.app'
+          binary="$app/Contents/MacOS/OfflineLiveCaptions"
+          test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+          codesign --verify --deep --strict "$app"
+          "$binary" --self-test "$RUNNER_TEMP/captions.json"
+          cat "$RUNNER_TEMP/captions.json"
+          python - "$RUNNER_TEMP/captions.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          result = json.loads(Path(sys.argv[1]).read_text())
+          assert len(result['captions']) == 3 and not result['errors']
+          assert 'Hong Kong' in result['captions'][0][1]
+          assert 'ROCm' in result['captions'][1][1]
+          assert '推理性能' in result['captions'][2][2]
+          PY
+      - name: Exercise desktop overlay if the runner has a desktop session
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: |
+          if [ "$(stat -f %Su /dev/console)" = "$(id -un)" ]; then
+            python scripts/macos_smoke.py
+          else
+            echo '::notice::No matching console session. The packaged offline-caption test ran; interactive overlay testing requires a signed-in desktop.'
+          fi
+      - name: Archive the signed app bundle
+        env:
+          PACKAGE_NAME: OfflineLiveCaptions-macOS-${{ matrix.name }}
+        run: |
+          mkdir -p artifact
+          ditto -c -k --sequesterRsrc --keepParent dist/OfflineLiveCaptions.app "artifact/$PACKAGE_NAME.zip"
+          unzip -tq "artifact/$PACKAGE_NAME.zip"
+          (cd artifact && shasum -a 256 "$PACKAGE_NAME.zip" > "$PACKAGE_NAME.zip.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OfflineLiveCaptions-macOS-${{ matrix.name }}
+          path: artifact/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
