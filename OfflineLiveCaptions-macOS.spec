@@ -9,10 +9,14 @@ resources = [
     (str(root / "演示音频.wav"), "."),
     (str(root / "开始使用-macOS.txt"), "."),
 ]
+binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("_sounddevice_data")
+native_cli = root / "native" / "whisper-cli"
+if native_cli.is_file():
+    binaries.append((str(native_cli), "native"))
 a = Analysis(
     [str(root / "app.py")],
     pathex=[str(root)],
-    binaries=collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("_sounddevice_data"),
+    binaries=binaries,
     datas=resources + collect_data_files("opencc") + copy_metadata("webrtcvad-wheels"),
     excludes=["overlay"],
 )

@@ -11,24 +11,26 @@ on:
       - '演示音频.wav'
       - '.github/workflows/build-macos.yml'
   workflow_dispatch:
+    inputs:
+      architecture:
+        description: Processor family to build
+        type: choice
+        options: [Both, AppleSilicon, Intel]
+        default: Both
 
 permissions:
   contents: read
 
 jobs:
   bundle:
-    name: macOS ${{ matrix.name }}
+    name: macOS ${{ matrix.arch == 'x86_64' && 'Intel' || 'AppleSilicon' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-            name: AppleSilicon
-          - runner: macos-15-intel
-            arch: x86_64
-            name: Intel
-    runs-on: ${{ matrix.runner }}
+        arch: ${{ fromJSON(inputs.architecture == 'Intel' && '["x86_64"]' || inputs.architecture == 'AppleSilicon' && '["arm64"]' || '["arm64","x86_64"]') }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    env:
+      PACKAGE_NAME: OfflineLiveCaptions-macOS-${{ matrix.arch == 'x86_64' && 'Intel' || 'AppleSilicon' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -43,7 +45,19 @@ jobs:
           python -m pip install --only-binary=:all: -r requirements.txt
           python -m pip check
           python -c 'import _tkinter, engine, overlay_macos; print("Tk", _tkinter.TK_VERSION)'
-          python scripts/fetch_models.py
+          python scripts/fetch_models.py ${{ matrix.arch == 'x86_64' && '--intel' || '' }}
+      - name: Build Intel-optimized speech recognizer
+        if: matrix.arch == 'x86_64'
+        run: |
+          git clone --depth 1 --branch v1.8.6 https://github.com/ggml-org/whisper.cpp.git "$RUNNER_TEMP/whisper.cpp"
+          test "$(git -C "$RUNNER_TEMP/whisper.cpp" rev-parse HEAD)" = 23ee03506a91ac3d3f0071b40e66a430eebdfa1d
+          cmake -S "$RUNNER_TEMP/whisper.cpp" -B "$RUNNER_TEMP/whisper-build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DWHISPER_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/whisper-build" --target whisper-cli --parallel 4
+          mkdir -p native
+          cp "$RUNNER_TEMP/whisper-build/bin/whisper-cli" native/
+          cp "$RUNNER_TEMP/whisper.cpp/LICENSE" models/whisper/LICENSE-whisper.cpp
       - name: Build native app
         run: python -m PyInstaller --noconfirm OfflineLiveCaptions-macOS.spec
       - name: Verify architecture, signing, and offline captions
@@ -60,6 +74,7 @@ jobs:
           echo 'Running bundled offline inference'
           python - "$binary" "$RUNNER_TEMP/captions.json" <<'PY'
           import json
+          import os
           import subprocess
           import sys
           from pathlib import Path
@@ -74,6 +89,8 @@ jobs:
           assert 'Hong Kong' in result['captions'][0][1]
           assert 'ROCm' in result['captions'][1][1]
           assert '推理性能' in result['captions'][2][2]
+          if os.environ['EXPECTED_ARCH'] == 'x86_64':
+              assert result['captions'][-1][3] < 15, 'Intel processing fell behind the sample'
           PY
       - name: Exercise desktop overlay if the runner has a desktop session
         timeout-minutes: 2
@@ -86,16 +103,14 @@ jobs:
             echo '::notice::No matching console session. The packaged offline-caption test ran; interactive overlay testing requires a signed-in desktop.'
           fi
       - name: Archive the signed app bundle
-        env:
-          PACKAGE_NAME: OfflineLiveCaptions-macOS-${{ matrix.name }}
         run: |
           mkdir -p artifact
           ditto -c -k --sequesterRsrc --keepParent dist/OfflineLiveCaptions.app "artifact/$PACKAGE_NAME.zip"
           unzip -tq "artifact/$PACKAGE_NAME.zip"
           (cd artifact && shasum -a 256 "$PACKAGE_NAME.zip" > "$PACKAGE_NAME.zip.sha256")
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: OfflineLiveCaptions-macOS-${{ matrix.name }}
+          name: ${{ env.PACKAGE_NAME }}
           path: artifact/*
           if-no-files-found: error
           compression-level: 0

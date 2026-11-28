@@ -9,4 +9,4 @@
 
 模型已经随应用打包，运行时可以断网。输入音量条不动时，在「系统设置 → 隐私与安全性 → 麦克风」检查许可和输入设备。
 
-识别模型为 OpenAI Whisper base.en（Systran 的 CTranslate2 转换）。翻译模型为 Helsinki-NLP OPUS-MT en-zh（Zoowr 的 CTranslate2 INT8 转换）。模型信息和许可证位于应用包的 Contents/Resources/models。
+识别模型为 OpenAI Whisper base.en。Apple 芯片版使用 Systran 的 CTranslate2 转换，Intel 版使用 whisper.cpp 的 Q5_1 权重。翻译模型为 Helsinki-NLP OPUS-MT en-zh（Zoowr 的 CTranslate2 INT8 转换）。模型信息和许可证位于应用包的 Contents/Resources/models。

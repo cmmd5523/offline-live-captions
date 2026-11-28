@@ -1,7 +1,10 @@
+import io
 import os
 import re
+import subprocess
 import threading
 import time
+import wave
 from collections import deque
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -112,10 +115,15 @@ class CaptionEngine:
     def __init__(self, models: Path):
         threads = min(4, max(1, (os.cpu_count() or 2) // 2))
         compute_type = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
-        if not all((models / name / "model.bin").is_file() for name in ("whisper", "translate")):
+        self.native_whisper = models.parent / "native" / "whisper-cli"
+        self.native_model = models / "whisper" / "ggml-base.en-q5_1.bin"
+        self.whisper = None
+        asr_weights = self.native_model if self.native_whisper.is_file() else models / "whisper" / "model.bin"
+        if not asr_weights.is_file() or not (models / "translate" / "model.bin").is_file():
             raise FileNotFoundError("缺少离线模型。请完整解压压缩包，保留 models 文件夹。")
-        self.whisper = WhisperModel(str(models / "whisper"), device="cpu", compute_type=compute_type,
-                                    cpu_threads=threads, local_files_only=True)
+        if not self.native_whisper.is_file():
+            self.whisper = WhisperModel(str(models / "whisper"), device="cpu", compute_type=compute_type,
+                                        cpu_threads=threads, local_files_only=True)
         mt = models / "translate"
         self.translator = ctranslate2.Translator(str(mt), device="cpu", compute_type=compute_type,
                                                 intra_threads=min(threads, 2))
@@ -124,6 +132,31 @@ class CaptionEngine:
         self.simplify = OpenCC("t2s")
 
     def recognize(self, audio, overlap):
+        if self.whisper is None:
+            text = self.recognize_native(audio, overlap)
+        else:
+            text = self.recognize_ct2(audio, overlap)
+        return re.sub(r"\b(?:ROCm|ROCK[- ]?M|ROCK['’]EM|ROCKUM)\b", "ROCm", text, flags=re.I)
+
+    def recognize_native(self, audio, overlap):
+        # Pass audio in memory. Keep a short lead-in when a continuous phrase was split.
+        audio = audio[round(max(0, overlap - 0.18) * RATE):]
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, RATE, 0, "NONE", ""))
+            wav.writeframes(audio.astype("<i2", copy=False).tobytes())
+        result = subprocess.run(
+            [str(self.native_whisper), "-m", str(self.native_model), "-f", "-", "-l", "en",
+             "-ng", "-t", "4", "-ac", "400", "-nt", "-np", "-nf", "-bo", "1", "-bs", "1",
+             "--prompt", HOTWORDS],
+            input=buffer.getvalue(), capture_output=True, timeout=25,
+        )
+        if result.returncode:
+            error = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            raise RuntimeError(error[-1] if error else "本地识别程序退出。")
+        return " ".join(result.stdout.decode("utf-8", errors="replace").split())
+
+    def recognize_ct2(self, audio, overlap):
         segments, _ = self.whisper.transcribe(
             audio.astype(np.float32) / 32768, language="en", beam_size=3,
             condition_on_previous_text=False, without_timestamps=False,
@@ -137,9 +170,7 @@ class CaptionEngine:
                 caption.append("".join(w.word for w in segment.words if w.end > overlap + 0.03))
             else:
                 caption.append(segment.text)
-        text = " ".join(part.strip() for part in caption if part.strip())
-        text = re.sub(r"\b(?:ROCm|ROCK[- ]?M|ROCK['’]EM|ROCKUM)\b", "ROCm", text, flags=re.I)
-        return text
+        return " ".join(part.strip() for part in caption if part.strip())
 
     def translate(self, english):
         sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z\"“])", english)

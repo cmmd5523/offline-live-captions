@@ -2,5 +2,7 @@
 __pycache__/
 models/
 build/
+dist/
+native/
 release/
 self-test*.json

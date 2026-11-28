@@ -1,5 +1,6 @@
 import hashlib
 import shutil
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -49,6 +50,14 @@ def download(url, target, expected=None):
 
 if __name__ == "__main__":
     for folder, repository, revision, sha, files in MODELS:
+        if folder == "whisper" and "--intel" in sys.argv[1:]:
+            name = "ggml-base.en-q5_1.bin"
+            download("https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+                     "5359861c739e955e79d9a303bcbc70fb988958b1/" + name,
+                     ROOT / folder / name,
+                     "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f")
+            print("Verified whisper.cpp weights", flush=True)
+            continue
         for name in files:
             download(f"https://huggingface.co/{repository}/resolve/{revision}/{name}",
                      ROOT / folder / name, sha if name == "model.bin" else None)
