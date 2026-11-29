@@ -13,7 +13,9 @@ if __name__ == "__main__":
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
+from context_translate import ContextWorker, LocalChat
 from engine import CaptionEngine, LiveSession, microphone_blocks, microphones, sample_blocks
+from model_settings import SMALL_DIR, ModelSettings, install_strong_speech, strong_speech_available
 
 if sys.platform != "darwin":
     from overlay import SubtitleOverlay
@@ -41,8 +43,14 @@ class CaptionApp:
         self.root = root
         self.engine = None
         self.session = None
+        self.context = None
         self.events = Queue()
         self.records = []
+        self.current_record = None
+        self.settings = ModelSettings.load()
+        self.loading_models = True
+        self.speech_download = False
+        self.using_strong_speech = False
         self.demo = False
         self.warning = None
         self.stopping = False
@@ -155,6 +163,8 @@ class CaptionApp:
         self.label(history_bar, "字幕记录", 12).pack(side="left")
         self.save = self.button(history_bar, "保存中英文本", self.export)
         self.save.pack(side="right")
+        self.model_button = self.button(history_bar, "模型设置", self.open_model_settings)
+        self.model_button.pack(side="right", padx=(0, 6))
         log = tk.Frame(shell, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
         log.pack(fill="both", expand=True)
         scroll = ttk.Scrollbar(log)
@@ -246,9 +256,19 @@ class CaptionApp:
             self.set_status("离线就绪" if self.devices else "离线就绪 · 未找到麦克风", GREEN)
 
     def load_models(self):
+        native = (BASE / "native" / "whisper-cli").is_file()
+        strong = self.settings.strong_speech and strong_speech_available(native)
         try:
-            self.events.put(("loaded", CaptionEngine(BASE / "models")))
+            try:
+                engine = CaptionEngine(BASE / "models", SMALL_DIR if strong else None)
+            except Exception:
+                if not strong:
+                    raise
+                engine = CaptionEngine(BASE / "models")
+                strong = False
+            self.events.put(("loaded", (engine, strong)))
         except Exception as error:
+            self.events.put(("model_failed", None))
             self.events.put(("error", f"无法启动本地模型。{error}"))
 
     def update_controls(self):
@@ -264,6 +284,7 @@ class CaptionApp:
         self.gain_control.configure(state="disabled" if busy and self.demo else "readonly")
         self.refresh.configure(state="disabled" if busy else "normal")
         self.save.configure(state="normal" if self.records else "disabled")
+        self.model_button.configure(state="disabled" if busy or self.loading_models else "normal")
 
     def set_status(self, text, color=MUTED):
         self.status.configure(text=text, fg=color)
@@ -275,6 +296,121 @@ class CaptionApp:
         self.level.coords(self.level_fill, 0, 0, level * 66, 5)
         self.level.itemconfigure(self.level_fill, fill=RED if clipping else GREEN)
         self.level_label.configure(text="输入过大" if clipping else "输入音量", fg=RED if clipping else MUTED)
+
+    def open_model_settings(self):
+        dialog = tk.Toplevel(self.root, bg=BACKGROUND)
+        dialog.title("模型设置")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = tk.Frame(dialog, bg=BACKGROUND, padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+        use_model = tk.BooleanVar(dialog, self.settings.local_translation)
+        address = tk.StringVar(dialog, self.settings.url)
+        model = tk.StringVar(dialog, self.settings.model)
+        strong = tk.BooleanVar(dialog, self.settings.strong_speech)
+        native = (BASE / "native" / "whisper-cli").is_file()
+        result = Queue()
+        state = self.label(body, "", 10, MUTED, wraplength=410)
+
+        def check(text, var):
+            widget = tk.Checkbutton(body, text=text, variable=var, bg=BACKGROUND, fg=TEXT,
+                                    activebackground=BACKGROUND, activeforeground=TEXT, selectcolor=PANEL,
+                                    font=(UI_FONT, 11))
+            widget.pack(anchor="w", pady=(8, 2))
+            return widget
+
+        check("使用本机大模型结合前 3 句润色", use_model)
+        self.label(body, "适用 llama.cpp、Ollama 等本机兼容接口。只发送英文字幕文本。", 10, MUTED).pack(anchor="w")
+        for title, variable in (("本机 API 地址", address), ("模型名称（留空使用服务器第一个模型）", model)):
+            self.label(body, title, 10, MUTED).pack(anchor="w", pady=(9, 2))
+            tk.Entry(body, textvariable=variable, width=53, bg=PANEL, fg=TEXT,
+                     insertbackground=TEXT, relief="flat", font=(EN_FONT, 11)).pack(fill="x", ipady=5)
+
+        def test_api():
+            try:
+                client = LocalChat(address.get(), model.get())
+            except ValueError as error:
+                state.configure(text=str(error))
+                return
+            state.configure(text="正在测试本机模型…")
+            test.configure(state="disabled")
+
+            def work():
+                try:
+                    translated = client.translate("AMD uses ROCm to run the model.", ())
+                    result.put(("test", f"连接成功 · {translated}"))
+                except Exception:
+                    result.put(("test", "测试失败。检查本机服务、端口和模型名称。"))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        test = self.button(body, "测试连接", test_api)
+        test.pack(anchor="w", pady=(8, 5))
+        strong_check = check("用 Whisper small.en 识别英语口音", strong)
+
+        def download():
+            if self.speech_download:
+                return
+            self.speech_download = True
+            download_button.configure(state="disabled")
+            state.configure(text="正在下载高准确识别模型…")
+
+            def work():
+                try:
+                    install_strong_speech(native)
+                    result.put(("download", "识别模型已下载并校验，可以勾选并保存。"))
+                except Exception:
+                    result.put(("download", "模型下载失败，请检查网络后重试。"))
+                finally:
+                    self.speech_download = False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        download_button = self.button(body, f"下载识别模型（约 {'190' if native else '486'} MB）", download)
+        download_button.pack(anchor="w", pady=(4, 7))
+        state.pack(fill="x", pady=(1, 9))
+
+        def refresh():
+            try:
+                while True:
+                    kind, message = result.get_nowait()
+                    state.configure(text=message)
+                    if kind == "test":
+                        test.configure(state="normal")
+            except Empty:
+                pass
+            ready = strong_speech_available(native)
+            strong_check.configure(state="normal" if ready else "disabled")
+            download_button.configure(state="disabled" if ready or self.speech_download else "normal")
+            dialog.after(300, refresh)
+
+        def save():
+            chosen = ModelSettings(use_model.get(), address.get().strip(), model.get().strip(),
+                                   strong.get() and strong_speech_available(native))
+            try:
+                if chosen.local_translation:
+                    LocalChat(chosen.url, chosen.model)
+                chosen.save()
+            except (OSError, ValueError) as error:
+                state.configure(text=str(error))
+                return
+            reload_model = chosen.strong_speech != self.settings.strong_speech
+            self.settings = chosen
+            if self.context:
+                self.context.close()
+                self.context = None
+            dialog.destroy()
+            if reload_model:
+                self.engine = None
+                self.loading_models = True
+                self.set_status("正在切换语音识别模型…")
+                self.update_controls()
+                threading.Thread(target=self.load_models, daemon=True).start()
+
+        self.button(body, "保存设置", save, primary=True).pack(anchor="e")
+        dialog.grab_set()
+        dialog.focus_set()
+        refresh()
 
     def toggle_mic(self):
         if self.session and not self.demo:
@@ -290,6 +426,17 @@ class CaptionApp:
             self.begin(lambda stop, ready: sample_blocks(BASE / "演示音频.wav", stop, ready), True)
 
     def begin(self, source, demo):
+        if self.context:
+            self.context.close()
+        self.context = None
+        if self.settings.local_translation:
+            try:
+                client = LocalChat(self.settings.url, self.settings.model)
+            except ValueError:
+                pass
+            else:
+                self.context = ContextWorker(client, lambda *event: self.events.put(("refinement", event)))
+        self.current_record = None
         self.demo = demo
         self.warning = None
         self.stopping = False
@@ -316,40 +463,79 @@ class CaptionApp:
             english = english.rstrip(" .!?…") + "…"
             if chinese:
                 chinese = chinese.rstrip(" .。！？!?…") + "…"
-        self.chinese.configure(text=chinese or "中文暂未生成")
-        self.english.configure(text=english)
-        if self.overlay:
-            self.overlay.set_caption(chinese, english)
+        self.display_caption(chinese, english)
+        self.current_record = None
         if not final:
             return
         now = datetime.now().strftime("%H:%M:%S")
         source = "  演示" if self.demo else ""
         self.records.append((now + source, chinese, english))
+        index = len(self.records) - 1
+        self.current_record = index
         follow = self.history.yview()[1] >= 0.98
         self.history.configure(state="normal")
-        self.history.insert("end", now + source + "\n", "time")
-        if chinese:
-            self.history.insert("end", chinese + "\n", "zh")
-        self.history.insert("end", english + "\n\n", "en")
+        self.insert_record(index, "end")
         self.history.configure(state="disabled")
         if follow:
             self.history.see("end")
         self.save.configure(state="normal")
+        if self.context:
+            self.context.submit(index, english)
+
+    def display_caption(self, chinese, english):
+        self.chinese.configure(text=chinese or "中文暂未生成")
+        self.english.configure(text=english)
+        if self.overlay:
+            self.overlay.set_caption(chinese, english)
+
+    def insert_record(self, index, position):
+        at, chinese, english = self.records[index]
+        tag = f"caption-{index}"
+        self.history.insert(position, at + "\n", (tag, "time"),
+                            chinese + "\n" if chinese else "", (tag, "zh"),
+                            english + "\n\n", (tag, "en"))
+
+    def refine_caption(self, worker, index, chinese):
+        if worker is not self.context:
+            return
+        if self.session and not self.stopping and not self.warning:
+            label = "本机大模型润色" if chinese else "暂用离线译文 · 本机模型未返回有效译文"
+            self.set_status(label, GREEN if chinese else ACCENT)
+        if not chinese:
+            return
+        at, _, english = self.records[index]
+        self.records[index] = at, chinese, english
+        first, last = map(str, self.history.tag_ranges(f"caption-{index}"))
+        self.history.configure(state="normal")
+        self.history.delete(first, last)
+        self.insert_record(index, first)
+        self.history.configure(state="disabled")
+        if self.current_record == index:
+            self.display_caption(chinese, english)
 
     def poll(self):
         try:
             while True:
                 event, value = self.events.get_nowait()
                 if event == "loaded":
-                    self.engine = value
+                    self.engine, self.using_strong_speech = value
+                    self.loading_models = False
                     self.update_controls()
-                    self.set_status("离线就绪" if self.devices else "离线就绪 · 未找到麦克风", GREEN)
+                    label = "离线就绪 · small.en" if self.using_strong_speech else "离线就绪"
+                    if self.settings.strong_speech and not self.using_strong_speech:
+                        label = "small.en 未就绪 · 使用标准识别"
+                    self.set_status(label if self.devices else label + " · 未找到麦克风", GREEN)
+                elif event == "model_failed":
+                    self.loading_models = False
+                    self.update_controls()
                 elif event == "ready" and not self.stopping:
                     self.set_status("正在识别演示音频" if self.demo else "正在听译 · 离线", GREEN)
                 elif event == "level" and not self.stopping:
                     self.show_level(*value)
                 elif event in ("caption", "draft_caption"):
                     self.show_caption(value, final=event == "caption")
+                elif event == "refinement":
+                    self.refine_caption(*value)
                 elif event in ("warning", "error"):
                     self.warning = value
                     self.set_status(value, ACCENT)
@@ -379,6 +565,8 @@ class CaptionApp:
     def close(self):
         if self.session:
             self.session.stop.set()
+        if self.context:
+            self.context.close()
         if self.overlay:
             self.overlay.hide()
         self.root.destroy()

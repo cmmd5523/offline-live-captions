@@ -1,6 +1,7 @@
 import hashlib
 import shutil
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -31,8 +32,9 @@ def download(url, target, expected=None):
     if target.is_file() and (expected is None or digest(target) == expected):
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(target.suffix + ".part")
     for attempt in range(3):
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as scratch:
+            temp = Path(scratch.name)
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "OfflineLiveCaptions build"})
             with urllib.request.urlopen(request, timeout=45) as response, temp.open("wb") as output:

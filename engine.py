@@ -19,6 +19,8 @@ from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 from opencc import OpenCC
 
+from terminology import named_terms, normalize_terms, protect_terms, recognition_terms, restore_terms
+
 
 RATE = 16_000
 FRAME = 320  # 20 ms for WebRTC VAD
@@ -147,17 +149,19 @@ class Phrases:
 
 
 class CaptionEngine:
-    def __init__(self, models: Path):
+    def __init__(self, models: Path, strong_speech: Path | None = None):
         threads = min(4, max(1, (os.cpu_count() or 2) // 2))
         compute_type = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
         self.native_whisper = models.parent / "native" / "whisper-cli"
-        self.native_model = models / "whisper" / "ggml-base.en-q5_1.bin"
+        self.native_model = (strong_speech / "ggml-small.en-q5_1.bin" if strong_speech
+                             else models / "whisper" / "ggml-base.en-q5_1.bin")
+        whisper_root = strong_speech or models / "whisper"
         self.whisper = None
-        asr_weights = self.native_model if self.native_whisper.is_file() else models / "whisper" / "model.bin"
+        asr_weights = self.native_model if self.native_whisper.is_file() else whisper_root / "model.bin"
         if not asr_weights.is_file() or not (models / "translate" / "model.bin").is_file():
             raise FileNotFoundError("缺少离线模型。请完整解压压缩包，保留 models 文件夹。")
         if not self.native_whisper.is_file():
-            self.whisper = WhisperModel(str(models / "whisper"), device="cpu", compute_type=compute_type,
+            self.whisper = WhisperModel(str(whisper_root), device="cpu", compute_type=compute_type,
                                         cpu_threads=threads, local_files_only=True)
         mt = models / "translate"
         self.translator = ctranslate2.Translator(str(mt), device="cpu", compute_type=compute_type,
@@ -171,7 +175,7 @@ class CaptionEngine:
             text = self.recognize_native(audio, overlap)
         else:
             text = self.recognize_ct2(audio, overlap)
-        return re.sub(r"\b(?:ROCm|ROCK[- ]?M|ROCK['’]EM|ROCKUM)\b", "ROCm", text, flags=re.I)
+        return recognition_terms(text)
 
     def recognize_native(self, audio, overlap):
         # Pass audio in memory. Keep a short lead-in when a continuous phrase was split.
@@ -207,13 +211,27 @@ class CaptionEngine:
                 caption.append(segment.text)
         return " ".join(part.strip() for part in caption if part.strip())
 
-    def translate(self, english):
-        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z\"“])", english)
+    def translate_batch(self, sentences):
         tokens = [[">>cmn_Hans<<", *self.source.encode(sentence, out_type=str), "</s>"]
                   for sentence in sentences]
         results = self.translator.translate_batch(tokens, beam_size=4, max_decoding_length=150)
-        text = "".join(self.target.decode([p for p in result.hypotheses[0]
-                                          if p not in ("</s>", "<pad>")]) for result in results)
+        return [self.target.decode([p for p in result.hypotheses[0] if p not in ("</s>", "<pad>")])
+                for result in results]
+
+    def translate(self, english):
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z\"“])", english)
+        masked = [protect_terms(sentence) for sentence in sentences]
+        translated = self.translate_batch([text for text, _ in masked])
+        for index, (sentence, (_, replacements)) in enumerate(zip(sentences, masked)):
+            restored = normalize_terms(restore_terms(translated[index], replacements))
+            wanted = named_terms(sentence)
+            if not set(wanted).issubset(named_terms(restored)):
+                restored = normalize_terms(self.translate_batch([sentence])[0])
+                missing = [term for term in wanted if term not in named_terms(restored)]
+                if missing:
+                    restored += f"（{'、'.join(missing)}）"
+            translated[index] = restored
+        text = "".join(translated)
         text = self.simplify.convert(text).strip()
         if re.search(r"\bdevelopers?[’']? conference\b", english, re.I):
             text = re.sub(r"开发(?:商|人员|者)?(?:会议|大会)", "开发者大会", text)
