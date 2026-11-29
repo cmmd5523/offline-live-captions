@@ -1,7 +1,9 @@
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot 'release'))
+
 $ErrorActionPreference = 'Stop'
 $appRoot = $PSScriptRoot
 $python = Join-Path $appRoot '.venv/Scripts/python.exe'
-$output = Join-Path $appRoot 'release'
+$output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $app = Join-Path $output 'OfflineLiveCaptions'
 
 Push-Location $appRoot

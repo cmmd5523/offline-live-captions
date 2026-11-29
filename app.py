@@ -295,7 +295,7 @@ class CaptionApp:
         self.stopping = False
         self.set_status("正在打开麦克风…" if not demo else "正在加载演示…")
         self.chinese.configure(text="等待英语语音…")
-        self.english.configure(text="在讲者停顿后出字幕。")
+        self.english.configure(text="听到一段后先显示字幕，句子说完后补全。")
         read_gain = (lambda: self.input_gain) if not demo else None
         self.session = LiveSession(self.engine, source, lambda *event: self.events.put(event), read_gain)
         if self.show_overlay.get():
@@ -310,14 +310,20 @@ class CaptionApp:
             self.set_status("正在处理最后一段语音…")
             self.update_controls()
 
-    def show_caption(self, caption):
+    def show_caption(self, caption, final=True):
         _, english, chinese, _ = caption
-        now = datetime.now().strftime("%H:%M:%S")
-        source = "  演示" if self.demo else ""
+        if not final:
+            english = english.rstrip(" .!?…") + "…"
+            if chinese:
+                chinese = chinese.rstrip(" .。！？!?…") + "…"
         self.chinese.configure(text=chinese or "中文暂未生成")
         self.english.configure(text=english)
         if self.overlay:
             self.overlay.set_caption(chinese, english)
+        if not final:
+            return
+        now = datetime.now().strftime("%H:%M:%S")
+        source = "  演示" if self.demo else ""
         self.records.append((now + source, chinese, english))
         follow = self.history.yview()[1] >= 0.98
         self.history.configure(state="normal")
@@ -342,8 +348,8 @@ class CaptionApp:
                     self.set_status("正在识别演示音频" if self.demo else "正在听译 · 离线", GREEN)
                 elif event == "level" and not self.stopping:
                     self.show_level(*value)
-                elif event == "caption":
-                    self.show_caption(value)
+                elif event in ("caption", "draft_caption"):
+                    self.show_caption(value, final=event == "caption")
                 elif event in ("warning", "error"):
                     self.warning = value
                     self.set_status(value, ACCENT)

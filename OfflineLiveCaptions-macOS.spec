@@ -28,7 +28,7 @@ app = BUNDLE(
     files,
     name="OfflineLiveCaptions.app",
     bundle_identifier="io.github.cmmd5523.offline-live-captions",
-    version="1.0.0",
+    version="1.0.1",
     info_plist={
         "CFBundleDisplayName": "现场字幕",
         "LSMinimumSystemVersion": "14.0",

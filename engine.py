@@ -23,6 +23,34 @@ from opencc import OpenCC
 RATE = 16_000
 FRAME = 320  # 20 ms for WebRTC VAD
 HOTWORDS = "AMD, ROCm, Radeon, Ryzen, Instinct, EPYC, GPU, NPU, PyTorch, ONNX, HIP"
+SENTENCE_PAUSE = object()
+SENTENCE_PAUSE_FRAMES = 55  # 1.1 seconds of silence, longer than an ASR chunk break
+MAX_SENTENCE_WORDS = 48
+CONTINUATION_WORDS = frozenset("a an and as at because but by for from how if in is it of on or so that the "
+                               "then this to until we when where which while with would you your".split())
+LEADING_CLAUSE_BREAK = re.compile(
+    r"^((?:if|when|once|although|unless|while)\b[^,.!?;]+)\.\s+"
+    r"(we|you|they|he|she|i|it|the|this|that|these|those|our|your)\b", re.IGNORECASE
+)
+
+
+def join_sentence(prefix, fragment):
+    combined = f"{prefix} {fragment}" if prefix else fragment
+    repaired = LEADING_CLAUSE_BREAK.sub(
+        lambda m: f"{m[1][0].upper()}{m[1][1:]}, {'I' if m[2].lower() == 'i' else m[2].lower()}",
+        combined,
+    )
+    if repaired != combined or not prefix:
+        return repaired
+    # Recognizers often add a full stop and capitalize the next fragment at a short pause.
+    # Lowercase common continuation words without rewriting acronyms and names.
+    first, _, rest = fragment.partition(" ")
+    word = first.lower().strip(",.?!")
+    stem = prefix.rstrip(" .!?…")
+    gerund = word.endswith("ing") and stem.lower().endswith((" avoid", " finish", " stop", " continue"))
+    if first.istitle() and (word in CONTINUATION_WORDS or gerund):
+        fragment = " ".join(part for part in (first.lower(), rest) if part)
+    return f"{stem} {fragment}"
 
 
 def microphones(refresh=False):
@@ -80,11 +108,17 @@ class Phrases:
         self.tail = 0
         self.voiced = 0
         self.overlap = 0
+        self.quiet = 0
+        self.sentence_open = False
 
     def push(self, frame):
         voiced = self.vad.is_speech(frame.tobytes(), RATE)
+        self.quiet = 0 if voiced else self.quiet + 1
         if not self.frames:
             self.leading.append((frame, voiced))
+            if self.sentence_open and self.quiet >= SENTENCE_PAUSE_FRAMES:
+                self.sentence_open = False
+                return SENTENCE_PAUSE
             if sum(flag for _, flag in self.leading) >= 3:
                 self.frames = [item for item, _ in self.leading]
                 self.voiced = sum(flag for _, flag in self.leading)
@@ -104,6 +138,7 @@ class Phrases:
         result = None
         if self.voiced >= 12:
             result = (np.concatenate(self.frames), self.overlap)
+            self.sentence_open = True
         self.frames = self.frames[-23:] if continue_speech else []
         self.overlap = len(self.frames) * FRAME / RATE
         self.voiced = 0
@@ -203,11 +238,12 @@ class LiveSession:
         threading.Thread(target=self.recognize, daemon=True).start()
 
     def queue_phrase(self, phrase):
-        if phrase:
+        if phrase is not None:
             try:
-                self.pending.put_nowait((time.monotonic(), *phrase))
+                self.pending.put_nowait((time.monotonic(), phrase))
             except Full:
-                self.notify("warning", "处理跟不上语音，部分字幕已跳过。")
+                if phrase is not SENTENCE_PAUSE:
+                    self.notify("warning", "处理跟不上语音，部分字幕已跳过。")
 
     def capture(self):
         phrases = Phrases()
@@ -219,6 +255,7 @@ class LiveSession:
                 if block is None:
                     self.notify("warning", "麦克风输入出现丢帧。")
                     self.queue_phrase(phrases.finish())
+                    self.queue_phrase(SENTENCE_PAUSE)
                     phrases = Phrases()
                     pending = np.empty(0, dtype=np.int16)
                     continue
@@ -247,22 +284,36 @@ class LiveSession:
             self.finished_capture.set()
 
     def recognize(self):
+        sentence = ""
+        caption = None
         try:
             while not self.finished_capture.is_set() or not self.pending.empty():
                 try:
-                    queued_at, audio, overlap = self.pending.get(timeout=0.12)
+                    queued_at, phrase = self.pending.get(timeout=0.12)
                 except Empty:
                     continue
-                english = self.engine.recognize(audio, overlap)
+                if phrase is SENTENCE_PAUSE:
+                    if caption is not None:
+                        self.notify("caption", caption)
+                    sentence, caption = "", None
+                    continue
+                english = self.engine.recognize(*phrase)
                 if not english:
                     continue
+                sentence = join_sentence(sentence, english)
                 try:
-                    chinese = self.engine.translate(english)
+                    chinese = self.engine.translate(sentence)
                 except Exception as error:
                     self.notify("warning", f"中文翻译失败。{error}")
                     chinese = ""
-                self.notify("caption", (queued_at - self.started_at, english, chinese,
-                                        time.monotonic() - queued_at))
+                caption = (queued_at - self.started_at, sentence, chinese, time.monotonic() - queued_at)
+                if len(sentence.split()) >= MAX_SENTENCE_WORDS:
+                    self.notify("caption", caption)
+                    sentence, caption = "", None
+                else:
+                    self.notify("draft_caption", caption)
+            if caption is not None:
+                self.notify("caption", caption)
         except Exception as error:
             self.stop.set()
             self.notify("error", f"语音识别失败。{error}")
