@@ -188,10 +188,11 @@ class CaptionEngine:
 
 
 class LiveSession:
-    def __init__(self, engine, source, notify):
+    def __init__(self, engine, source, notify, read_gain=None):
         self.engine = engine
         self.source = source
         self.notify = notify
+        self.read_gain = read_gain
         self.stop = threading.Event()
         self.finished_capture = threading.Event()
         self.pending = Queue(maxsize=6)
@@ -212,6 +213,7 @@ class LiveSession:
         phrases = Phrases()
         pending = np.empty(0, dtype=np.int16)
         last_level = 0
+        clipped_until = 0
         try:
             for block in self.source(self.stop, lambda: self.notify("ready", None)):
                 if block is None:
@@ -220,15 +222,21 @@ class LiveSession:
                     phrases = Phrases()
                     pending = np.empty(0, dtype=np.int16)
                     continue
+                now = time.monotonic()
+                if self.read_gain is not None and len(block):
+                    scaled = block.astype(np.int32) * self.read_gain()
+                    if scaled.max() >= 32767 or scaled.min() <= -32768:
+                        clipped_until = now + 0.7
+                    block = np.clip(scaled, -32768, 32767).astype(np.int16)
                 samples = np.concatenate((pending, block))
                 count = len(samples) // FRAME * FRAME
                 for offset in range(0, count, FRAME):
                     self.queue_phrase(phrases.push(samples[offset:offset + FRAME]))
                 pending = samples[count:]
-                now = time.monotonic()
                 if now - last_level >= 0.09 and len(block):
                     rms = np.sqrt(np.mean(np.square(block.astype(np.float32) / 32768)))
-                    self.notify("level", float(min(1, rms * 12)))
+                    clipping = now < clipped_until
+                    self.notify("level", (1.0 if clipping else float(min(1, rms * 12)), clipping))
                     last_level = now
             if len(pending):
                 self.queue_phrase(phrases.push(np.pad(pending, (0, FRAME - len(pending)))))

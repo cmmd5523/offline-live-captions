@@ -32,6 +32,8 @@ TEXT = "#f4f6fa"
 MUTED = "#aab5c6"
 ACCENT = "#ff8b67"
 GREEN = "#82e0b2"
+RED = "#ff6268"
+GAIN_STEPS = (1, 2, 4, 8)
 
 
 class CaptionApp:
@@ -44,6 +46,7 @@ class CaptionApp:
         self.demo = False
         self.warning = None
         self.stopping = False
+        self.input_gain = 1
         self.show_overlay = tk.BooleanVar(value=True)
         self.lock_overlay = tk.BooleanVar()
         self.overlay = None
@@ -118,7 +121,15 @@ class CaptionApp:
         self.level = tk.Canvas(monitor, width=66, height=5, bg=EDGE, bd=0, highlightthickness=0)
         self.level.pack(side="right", padx=(8, 0))
         self.level_fill = self.level.create_rectangle(0, 0, 0, 5, fill=GREEN, width=0)
-        self.label(monitor, "输入音量", 9, MUTED).pack(side="right")
+        self.level_label = self.label(monitor, "输入音量", 9, MUTED)
+        self.level_label.pack(side="right")
+        self.gain_control = ttk.Combobox(monitor, state="readonly", style="Mic.TCombobox",
+                                        values=[f"×{gain}" for gain in GAIN_STEPS],
+                                        font=(UI_FONT, 9), width=3)
+        self.gain_control.current(0)
+        self.gain_control.pack(side="right", padx=(4, 12))
+        self.gain_control.bind("<<ComboboxSelected>>", self.update_gain)
+        self.label(monitor, "麦克风增益", 9, MUTED).pack(side="right")
         for label, variable, command in (("锁定穿透", self.lock_overlay, self.apply_overlay_lock),
                                           ("桌面字幕", self.show_overlay, self.apply_overlay_visibility)):
             tk.Checkbutton(monitor, text=label, variable=variable, command=command,
@@ -250,11 +261,20 @@ class CaptionApp:
                             state="normal" if (can_stop and self.demo) or
                             (not busy and self.engine) else "disabled")
         self.input_list.configure(state="disabled" if busy else "readonly")
+        self.gain_control.configure(state="disabled" if busy and self.demo else "readonly")
         self.refresh.configure(state="disabled" if busy else "normal")
         self.save.configure(state="normal" if self.records else "disabled")
 
     def set_status(self, text, color=MUTED):
         self.status.configure(text=text, fg=color)
+
+    def update_gain(self, _event):
+        self.input_gain = GAIN_STEPS[self.gain_control.current()]
+
+    def show_level(self, level, clipping):
+        self.level.coords(self.level_fill, 0, 0, level * 66, 5)
+        self.level.itemconfigure(self.level_fill, fill=RED if clipping else GREEN)
+        self.level_label.configure(text="输入过大" if clipping else "输入音量", fg=RED if clipping else MUTED)
 
     def toggle_mic(self):
         if self.session and not self.demo:
@@ -276,7 +296,8 @@ class CaptionApp:
         self.set_status("正在打开麦克风…" if not demo else "正在加载演示…")
         self.chinese.configure(text="等待英语语音…")
         self.english.configure(text="在讲者停顿后出字幕。")
-        self.session = LiveSession(self.engine, source, lambda *event: self.events.put(event))
+        read_gain = (lambda: self.input_gain) if not demo else None
+        self.session = LiveSession(self.engine, source, lambda *event: self.events.put(event), read_gain)
         if self.show_overlay.get():
             self.apply_overlay_visibility()
         self.update_controls()
@@ -320,7 +341,7 @@ class CaptionApp:
                 elif event == "ready" and not self.stopping:
                     self.set_status("正在识别演示音频" if self.demo else "正在听译 · 离线", GREEN)
                 elif event == "level" and not self.stopping:
-                    self.level.coords(self.level_fill, 0, 0, value * 66, 5)
+                    self.show_level(*value)
                 elif event == "caption":
                     self.show_caption(value)
                 elif event in ("warning", "error"):
@@ -330,7 +351,7 @@ class CaptionApp:
                         messagebox.showerror("现场字幕", value, parent=self.root)
                 elif event == "done":
                     self.session = None
-                    self.level.coords(self.level_fill, 0, 0, 0, 5)
+                    self.show_level(0, False)
                     self.update_controls()
                     if not self.warning:
                         self.set_status("演示完成 · 离线就绪" if self.demo else "已停止 · 离线就绪", GREEN)

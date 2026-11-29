@@ -7,6 +7,8 @@
 5. 打开「锁定穿透」后，鼠标可以点击字幕下方的窗口。可从 Dock 回到控制窗口解除锁定。
 6. 如需保留字幕，点「保存中英文本」。音频在本机内存中处理。
 
+讲者声音太小时，边听译边把「麦克风增益」从 ×1 调到 ×2，仍偏小再试 ×4 或 ×8。音量条变红并显示「输入过大」时调低一档。
+
 模型已经随应用打包，运行时可以断网。输入音量条不动时，在「系统设置 → 隐私与安全性 → 麦克风」检查许可和输入设备。
 
 识别模型为 OpenAI Whisper base.en。Apple 芯片版使用 Systran 的 CTranslate2 转换，Intel 版使用 whisper.cpp 的 Q5_1 权重。翻译模型为 Helsinki-NLP OPUS-MT en-zh（Zoowr 的 CTranslate2 INT8 转换）。模型信息和许可证位于应用包的 Contents/Resources/models。
